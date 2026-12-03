@@ -1,0 +1,174 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Amazon Bedrock Knowledge Base backed by an existing standard S3 bucket (bucket name + prefix
+  as parameters) and Amazon S3 Vectors for serverless vector indexing.
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: chat-with-docs
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues:
+      - dev
+      - staging
+      - prod
+  DocsBucketName:
+    Type: String
+    Description: Name of your existing standard S3 bucket holding source documents.
+  DocsPrefix:
+    Type: String
+    Default: documents/
+    Description: S3 key prefix inside DocsBucketName where documents are stored (must end with /).
+  EmbeddingModelArn:
+    Type: String
+    Default: arn:aws:bedrock:us-east-1::foundation-model/amazon.titan-embed-text-v2:0
+    Description: Foundation embedding model ARN used by Bedrock Knowledge Base.
+  EmbeddingDimension:
+    Type: Number
+    Default: 1024
+    Description: Embedding vector dimension (1024 for Titan Text Embeddings v2).
+  ChunkMaxTokens:
+    Type: Number
+    Default: 512
+    Description: Maximum tokens per chunk for fixed-size chunking.
+  ChunkOverlapPercentage:
+    Type: Number
+    Default: 15
+    Description: Percentage overlap between adjacent chunks.
+
+Resources:
+  # Note: Bedrock Knowledge Base stores raw files in your existing standard S3 bucket
+  # (DocsBucketName/DocsPrefix), while embeddings require a vector index backend.
+  # S3 Vectors provides a zero-cluster, pay-per-use vector index directly inside S3.
+  VectorBucket:
+    Type: AWS::S3Vectors::VectorBucket
+    Properties:
+      VectorBucketName: !Sub "${ProjectName}-${Environment}-vectors-${AWS::AccountId}"
+      EncryptionConfiguration:
+        SseType: AES256
+
+  VectorIndex:
+    Type: AWS::S3Vectors::Index
+    DependsOn: VectorBucket
+    Properties:
+      VectorBucketName: !Sub "${ProjectName}-${Environment}-vectors-${AWS::AccountId}"
+      IndexName: !Sub "${ProjectName}-${Environment}-doc-index"
+      DataType: float32
+      Dimension: !Ref EmbeddingDimension
+      DistanceMetric: cosine
+
+  KnowledgeBaseExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${ProjectName}-${Environment}-kb-role"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: bedrock.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+      Policies:
+        - PolicyName: ReadExistingDocsBucket
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:ListBucket
+                Resource: !Sub "arn:aws:s3:::${DocsBucketName}"
+                Condition:
+                  StringLike:
+                    s3:prefix:
+                      - !Sub "${DocsPrefix}*"
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                Resource: !Sub "arn:aws:s3:::${DocsBucketName}/${DocsPrefix}*"
+        - PolicyName: InvokeEmbeddingModel
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - bedrock:InvokeModel
+                Resource: !Ref EmbeddingModelArn
+        - PolicyName: ManageS3VectorsIndex
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3vectors:PutVectors
+                  - s3vectors:GetVectors
+                  - s3vectors:DeleteVectors
+                  - s3vectors:QueryVectors
+                  - s3vectors:GetIndex
+                Resource:
+                  - !GetAtt VectorBucket.VectorBucketArn
+                  - !Sub "${VectorBucket.VectorBucketArn}/index/*"
+
+  KnowledgeBase:
+    Type: AWS::Bedrock::KnowledgeBase
+    DependsOn: VectorIndex
+    Properties:
+      Name: !Sub "${ProjectName}-${Environment}-kb"
+      Description: Managed RAG knowledge base reading documents from an existing S3 bucket/prefix.
+      RoleArn: !GetAtt KnowledgeBaseExecutionRole.Arn
+      KnowledgeBaseConfiguration:
+        Type: VECTOR
+        VectorKnowledgeBaseConfiguration:
+          EmbeddingModelArn: !Ref EmbeddingModelArn
+      StorageConfiguration:
+        Type: S3_VECTORS
+        S3VectorsConfiguration:
+          VectorBucketArn: !GetAtt VectorBucket.VectorBucketArn
+          IndexName: !Sub "${ProjectName}-${Environment}-doc-index"
+
+  DocsDataSource:
+    Type: AWS::Bedrock::DataSource
+    Properties:
+      Name: !Sub "${ProjectName}-${Environment}-s3-source"
+      Description: Existing S3 bucket and prefix containing uploaded PDFs/text/markdown files.
+      KnowledgeBaseId: !Ref KnowledgeBase
+      DataDeletionPolicy: RETAIN
+      DataSourceConfiguration:
+        Type: S3
+        S3Configuration:
+          BucketArn: !Sub "arn:aws:s3:::${DocsBucketName}"
+          InclusionPrefixes:
+            - !Ref DocsPrefix
+      VectorIngestionConfiguration:
+        ChunkingConfiguration:
+          ChunkingStrategy: FIXED_SIZE
+          FixedSizeChunkingConfiguration:
+            MaxTokens: !Ref ChunkMaxTokens
+            OverlapPercentage: !Ref ChunkOverlapPercentage
+
+Outputs:
+  KnowledgeBaseId:
+    Description: Bedrock Knowledge Base ID
+    Value: !Ref KnowledgeBase
+    Export:
+      Name: !Sub "${ProjectName}-${Environment}-KnowledgeBaseId"
+  KnowledgeBaseArn:
+    Description: Bedrock Knowledge Base ARN
+    Value: !GetAtt KnowledgeBase.KnowledgeBaseArn
+    Export:
+      Name: !Sub "${ProjectName}-${Environment}-KnowledgeBaseArn"
+  DataSourceId:
+    Description: Bedrock Data Source ID for triggering ingestion syncs
+    Value: !GetAtt DocsDataSource.DataSourceId
+    Export:
+      Name: !Sub "${ProjectName}-${Environment}-DataSourceId"
+  DocsBucketName:
+    Description: Parameterized existing S3 bucket name
+    Value: !Ref DocsBucketName
+  DocsPrefix:
+    Description: Parameterized S3 prefix
+    Value: !Ref DocsPrefix
